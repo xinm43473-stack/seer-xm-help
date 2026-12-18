@@ -149,6 +149,27 @@ $P_UPDATE_NOTIFY = (U @(0x6709,0x65B0,0x7248,0x672C)) + (U @(0xFF0C)) +
 #   -> "a new version is available, downloading it and restarting"
 $P_UPDATE_DOWNLOAD = U @(0x6709,0x65B0,0x7248,0x672C,0xFF0C,0x6B63,0x5728,0x4E0B,0x8F7D,0x5E76,0x91CD,0x542F)
 
+# ---- Update announcement -> tick the new activities automatically -----------
+# XM shows an update announcement box whenever a newer version is offered, e.g.
+#   [v2.7.1]:
+#   1. new [limited-time activity A];
+#   2. new [limited-time activity B];
+#   3. [new story chapter] new [...] ...
+# Every "new [<name>]" line that is NOT about a story update names a task the
+# new build adds. Such names are written into every account ini as
+#   <task prefix>[<name>]=1
+# right before the first section, so the updated game starts with them ticked.
+$P_ANN_NEW      = U @(0x65B0,0x589E)            # U+65B0 U+589E
+$P_ANN_STORY    = U @(0x5267,0x60C5)            # U+5267 U+60C5 (story -> skip)
+$P_TASK_PREFIX  = (U @(0x4EFB,0x52A1)) + '2-['  # U+4EFB U+52A1 "2-["
+$P_TASK_SECTION = '[' + (U @(0x5DC5,0x5CF0,0x5723,0x6218,0x4F11,0x95F2)) + '3v3]'
+$P_ANN_HEADER_RE = '^\s*\[\s*[vV]?\d+(?:\.\d+){1,3}\s*\]'
+# Text added to the WeCom update notification when the announcement lists new
+# activities: "new activities: " (U+65B0 U+589E U+6D3B U+52A8 U+FF1A),
+# separated by the ideographic comma U+3001.
+$P_NEW_ACTIVITY_LABEL = U @(0x65B0,0x589E,0x6D3B,0x52A8,0xFF1A)
+$P_ACTIVITY_SEP = U @(0x3001)
+
 # (The marker that identifies the "download finished" dialog lives in
 # click_ui.ps1, because -ScopeDownloaded is evaluated there.)
 # U+4EFB U+52A1 U+6267 U+884C U+8D85 U+65F6 U+FF0C U+672A U+68C0 U+6D4B U+5230 U+5B8C U+6210 U+63D0 U+793A
@@ -679,6 +700,7 @@ function Invoke-UpdateDownloadRestart {
     #      and launch it, so the caller can run step 1 again.
     #
     # Returns $true when XM is running again.
+    param([string[]]$ActivityNames = @())
     $ok = Invoke-ButtonClick -Key confirm -ScopeDownloaded -TimeoutSeconds 30
     if (-not $ok) {
         # Either the dialog is not up yet, or its text is not exposed to UI
@@ -703,6 +725,12 @@ function Invoke-UpdateDownloadRestart {
             try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
         }
         Start-Sleep -Seconds 3
+    }
+
+    # XM may have rewritten its ini files while it was closing, so apply the new
+    # activity ticks once more now that the process is really gone.
+    if ($ActivityNames -and @($ActivityNames).Count -gt 0) {
+        [void](Update-AccountActivitySelection -Names $ActivityNames)
     }
 
     # The updater may need a moment after its window is gone to put the new file
@@ -752,6 +780,202 @@ function Get-NewVersionNotifyText {
     # Message sent when XM showed the "a newer version exists" prompt and we
     # clicked through it.
     return $P_UPDATE_NOTIFY
+}
+
+function Test-UpdateAnnouncementName {
+    # Is this UIA Name the update announcement box?
+    # The box starts with the version header ("[v2.7.1]:"), lists the changes and
+    # mentions newly added entries. The task log box starts with timestamps
+    # instead, so the two never look alike.
+    param([string]$Name)
+    if (-not $Name) { return $false }
+    $t = ([string]$Name).Trim()
+    if ($t.Length -lt 10) { return $false }
+    if (-not $t.Contains($P_ANN_NEW)) { return $false }
+    if ($t -notmatch $P_ANN_HEADER_RE) { return $false }
+    if ($t -match '^\[\d{1,2}:\d{2}:\d{2}\]') { return $false }
+    return $true
+}
+
+function Get-UpdateAnnouncementText {
+    # Read the update announcement box through UI Automation.
+    # Returns its text, or $null when no such box is on screen.
+    $procs = @(Get-XMProcess)
+    if ($procs.Count -eq 0) { return $null }
+    $pids = @($procs | ForEach-Object { [int]$_.Id })
+    $tops = @()
+    try { $tops = @([Win.XW]::WindowsOfPids($pids)) } catch { return $null }
+    foreach ($h in $tops) {
+        try { $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$h) } catch { continue }
+        if ($null -eq $root) { continue }
+        # The announcement box reports ClassName 'Edit' (same class as the task
+        # log box), so ask for Edit-class descendants first.
+        try {
+            $cond = New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::ClassNameProperty, 'Edit')
+            $edits = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+            for ($i = 0; $i -lt $edits.Count; $i++) {
+                try {
+                    $n = [string]$edits.Item($i).Current.Name
+                    if (Test-UpdateAnnouncementName -Name $n) { return $n }
+                } catch {}
+            }
+        } catch {}
+        # Fallback: scan every descendant of this window, in case another XM
+        # build does not expose ClassName on the announcement control.
+        try {
+            $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                                 [System.Windows.Automation.Condition]::TrueCondition)
+            for ($i = 0; $i -lt $all.Count; $i++) {
+                try {
+                    $n = [string]$all.Item($i).Current.Name
+                    if (Test-UpdateAnnouncementName -Name $n) { return $n }
+                } catch {}
+            }
+        } catch {}
+    }
+    return $null
+}
+
+function Get-NewActivityNames {
+    # Pull the names of newly added activities out of the announcement text.
+    #
+    # From the real v2.7.1 box:
+    #   1. new [limited-time activity - breakthrough]      -> take the name
+    #   2. new [limited-time activity - final defense]     -> take the name
+    #   3. [new story chapter] new [...] story direct pass -> story, skip
+    # Any line mentioning a story update is skipped as a whole, so a story
+    # chapter whose title happens to contain an activity word is never ticked.
+    # The same activity listed twice is returned only once.
+    param([string]$Text)
+    $names = New-Object System.Collections.ArrayList
+    if (-not $Text) { return @() }
+    $seen = @{}
+    $rx = [regex]::Escape($P_ANN_NEW) + '\s*[\[\u3010]\s*([^\[\]\u3010\u3011]+?)\s*[\]\u3011]'
+    foreach ($line in ($Text -split "`r?`n")) {
+        if ($line.Contains($P_ANN_STORY)) { continue }
+        foreach ($m in [regex]::Matches($line, $rx)) {
+            $name = $m.Groups[1].Value.Trim()
+            if (-not $name) { continue }
+            if ($name.Contains($P_ANN_STORY)) { continue }
+            if (-not $seen.ContainsKey($name)) {
+                $seen[$name] = $true
+                [void]$names.Add($name)
+            }
+        }
+    }
+    return @($names.ToArray())
+}
+
+function Update-AccountActivitySelection {
+    # Write <P_TASK_PREFIX><name>]=1 for every given activity into every account
+    # ini under <XM folder>\ini\config, right before the section line
+    # [P_TASK_SECTION] (the first section of an account file).
+    #   * a file is an account file only if it contains that section line;
+    #   * an activity whose "task prefix [name]=" line already exists in that
+    #     file is left alone, so running this twice adds nothing the second time;
+    #   * files are GBK (code page 936) with CRLF line endings; both stay so.
+    # Returns the number of files changed.
+    param(
+        [string[]]$Names = @(),
+        [string]$ConfigDir = ''
+    )
+    if (-not $Names -or @($Names).Count -eq 0) { return 0 }
+    if (-not $ConfigDir) {
+        $exeDir = ''
+        try { $exeDir = Split-Path -Parent $script:XmExe } catch {}
+        if (-not $exeDir) { return 0 }
+        $ConfigDir = Join-Path (Join-Path $exeDir 'ini') 'config'
+    }
+    if (-not (Test-Path -LiteralPath $ConfigDir)) {
+        Write-Log ('  activity: config folder not found: ' + $ConfigDir) 'WARN'
+        return 0
+    }
+    $enc = [Text.Encoding]::GetEncoding(936)
+    $changed = 0
+    $files = @()
+    try { $files = @(Get-ChildItem -LiteralPath $ConfigDir -Filter '*.ini' -File -ErrorAction Stop) } catch { return 0 }
+    foreach ($f in $files) {
+        $text = ''
+        try { $text = [IO.File]::ReadAllText($f.FullName, $enc) } catch { continue }
+        if (-not $text) { continue }
+        $lines = [regex]::Split($text, '(?<=\n)')
+        $markerIdx = -1
+        $existing = @{}
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $trim = $lines[$i].Trim()
+            if ($trim.Length -eq 0) { continue }
+            if ($markerIdx -lt 0 -and $trim -eq $P_TASK_SECTION) { $markerIdx = $i }
+            if ($trim.StartsWith($P_TASK_PREFIX)) {
+                $eq = $trim.IndexOf('=')
+                if ($eq -gt 0) { $existing[$trim.Substring(0, $eq).Trim()] = $true }
+            }
+        }
+        # Only account files carry that section; other ini files are ignored.
+        if ($markerIdx -lt 0) { continue }
+        $eol = "`n"
+        if ($text.Contains("`r`n")) { $eol = "`r`n" }
+        $add = New-Object System.Collections.ArrayList
+        $addedNames = New-Object System.Collections.ArrayList
+        foreach ($name in $Names) {
+            if (-not $name) { continue }
+            $key = $P_TASK_PREFIX + $name + ']'
+            if ($existing.ContainsKey($key)) { continue }
+            [void]$add.Add($key + '=1' + $eol)
+            [void]$addedNames.Add($name)
+            $existing[$key] = $true
+        }
+        if ($add.Count -eq 0) {
+            Write-Log ('  activity: ' + $f.Name + ' already has all of them')
+            continue
+        }
+        $newText = ''
+        if ($markerIdx -gt 0) { $newText += (($lines[0..($markerIdx - 1)]) -join '') }
+        $newText += ($add -join '')
+        $newText += (($lines[$markerIdx..($lines.Count - 1)]) -join '')
+        try {
+            [IO.File]::WriteAllText($f.FullName, $newText, $enc)
+            $changed++
+            Write-Log ('  activity: ' + $f.Name + ' selected: ' + ($addedNames -join ', '))
+        } catch {
+            Write-Log ('  activity: could not write ' + $f.Name + ': ' + $_.Exception.Message) 'WARN'
+        }
+    }
+    return $changed
+}
+
+function Get-UpdateNewActivities {
+    # Read the announcement box, log what it says and return the new activity
+    # names found in it. Never throws: a missing or unreadable box returns @().
+    $acts = @()
+    try {
+        $annText = Get-UpdateAnnouncementText
+        if ($annText) {
+            $flat = @(($annText -split "`r?`n") | Where-Object { $_.Trim().Length -gt 0 }) -join ' | '
+            Write-Log ('  update announcement: ' + $flat)
+            $acts = @(Get-NewActivityNames -Text $annText)
+        } else {
+            Write-Log '  update announcement box not found -> no new activity selected' 'WARN'
+        }
+    } catch {
+        Write-Log ('  could not read the update announcement: ' + $_.Exception.Message) 'WARN'
+    }
+    if ($acts.Count -gt 0) {
+        Write-Log ('  new activities in this update: ' + ($acts -join ', '))
+    } else {
+        Write-Log '  no new activity in the update announcement'
+    }
+    return $acts
+}
+
+function Get-UpdateActivityNotifyText {
+    # Build the WeCom update notification. When the announcement had new
+    # activities, append their names on a second line:
+    #   <base text>
+    #   <new-activity label> name1 <sep> name2
+    param([string]$Base = '', [string[]]$ActivityNames = @())
+    if (-not $ActivityNames -or @($ActivityNames).Count -eq 0) { return $Base }
+    return ($Base + "`n" + $P_NEW_ACTIVITY_LABEL + (@($ActivityNames) -join $P_ACTIVITY_SEP))
 }
 
 # ---- locate the XM log box across ALL of XM's top-level windows ------------
@@ -1328,7 +1552,16 @@ if (-not $SkipLaunch) {
         # An OLD build offers nothing but "continue with this version": report it
         # and carry on with the current build, as this script always did.
         if ($script:LastClickedKey -eq 'enter_update') {
+            # The old prompt has no download button, but the announcement box is
+            # the same: tick any newly added activities before carrying on.
+            $legacyActs = @(Get-UpdateNewActivities)
+            if ($legacyActs.Count -gt 0) {
+                [void](Update-AccountActivitySelection -Names $legacyActs)
+            }
             $uvMsg = Get-NewVersionNotifyText
+            if ($legacyActs.Count -gt 0) {
+                $uvMsg = Get-UpdateActivityNotifyText -Base $uvMsg -ActivityNames $legacyActs
+            }
             Write-Log ('new-version prompt detected; notifying: ' + $uvMsg) 'WARN'
             if (Send-Wecom -Text $uvMsg) { Write-Log 'new-version notification sent.' }
             else { Write-Log 'new-version notification FAILED.' 'ERROR' }
@@ -1342,7 +1575,17 @@ if (-not $SkipLaunch) {
         $updateRounds++
         Write-Log ('--- update prompt: downloading the new build (round ' + $updateRounds +
                    '/' + $UpdateRestartLimit + ') ---')
-        if (Send-Wecom -Text $P_UPDATE_DOWNLOAD) { Write-Log 'update notification sent.' }
+
+        # Read the update announcement while the box is still on screen and tick
+        # every new (non-story) activity in all account ini files, so the updated
+        # build starts them. Existing entries are never duplicated.
+        $updateActivities = @(Get-UpdateNewActivities)
+        if ($updateActivities.Count -gt 0) {
+            [void](Update-AccountActivitySelection -Names $updateActivities)
+        }
+
+        $updateMsg = Get-UpdateActivityNotifyText -Base $P_UPDATE_DOWNLOAD -ActivityNames $updateActivities
+        if (Send-Wecom -Text $updateMsg) { Write-Log 'update notification sent.' }
         else { Write-Log 'update notification FAILED.' 'ERROR' }
 
         if ($updateRounds -gt $UpdateRestartLimit) {
@@ -1351,7 +1594,13 @@ if (-not $SkipLaunch) {
             Write-ExitSummary -Code 4
             exit 4
         }
-        if (-not (Invoke-UpdateDownloadRestart)) {
+        $restarted = $false
+        if ($updateActivities.Count -gt 0) {
+            $restarted = Invoke-UpdateDownloadRestart -ActivityNames $updateActivities
+        } else {
+            $restarted = Invoke-UpdateDownloadRestart
+        }
+        if (-not $restarted) {
             Write-Log 'the new build could not be downloaded or restarted' 'ERROR'
             Write-Log ("exit " + 4)
             Write-ExitSummary -Code 4
